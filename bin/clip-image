@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# clip-image: Extract image from OS clipboard and save to file.
+# Cross-platform: WSL, macOS, Linux (X11/Wayland).
+# Exit codes: 0 = saved, 1 = no image, 2 = missing tool, 3 = save failed.
+
+set -euo pipefail
+
+OUTFILE="${1:-/tmp/clipboard-image.png}"
+
+detect_platform() {
+    if [[ -f /proc/version ]] && grep -qi microsoft /proc/version 2>/dev/null; then
+        echo "wsl"
+    elif [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "macos"
+    else
+        echo "linux"
+    fi
+}
+
+grab_wsl() {
+    local win_path
+    win_path=$(wslpath -w "$OUTFILE")
+    local result
+    result=$(powershell.exe -NoProfile -NonInteractive -Command "
+        Add-Type -AssemblyName System.Windows.Forms
+        \$img = [System.Windows.Forms.Clipboard]::GetImage()
+        if (\$img -ne \$null) {
+            \$img.Save('$win_path', [System.Drawing.Imaging.ImageFormat]::Png)
+            Write-Output 'ok'
+        } else {
+            Write-Output 'empty'
+        }
+    " 2>&1 | tr -d '\r')
+
+    if [[ "$result" == "ok" ]]; then
+        return 0
+    else
+        echo "No image found in Windows clipboard." >&2
+        return 1
+    fi
+}
+
+grab_macos() {
+    if command -v pngpaste &>/dev/null; then
+        pngpaste "$OUTFILE" 2>/dev/null || { echo "No image in clipboard." >&2; return 1; }
+        return 0
+    fi
+
+    osascript -e '
+        try
+            set imgData to the clipboard as «class PNGf»
+            set f to open for access POSIX file "'"$OUTFILE"'" with write permission
+            set eof of f to 0
+            write imgData to f
+            close access f
+            return "ok"
+        on error
+            return "empty"
+        end try
+    ' | grep -q "ok" || { echo "No image in clipboard." >&2; return 1; }
+}
+
+grab_linux() {
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        if ! command -v wl-paste &>/dev/null; then
+            echo "Install wl-clipboard: sudo apt install wl-clipboard" >&2
+            return 2
+        fi
+        wl-paste --type image/png > "$OUTFILE" 2>/dev/null || { echo "No image in clipboard." >&2; return 1; }
+    else
+        if ! command -v xclip &>/dev/null; then
+            echo "Install xclip: sudo apt install xclip" >&2
+            return 2
+        fi
+        xclip -selection clipboard -t image/png -o > "$OUTFILE" 2>/dev/null || { echo "No image in clipboard." >&2; return 1; }
+    fi
+}
+
+platform=$(detect_platform)
+
+case "$platform" in
+    wsl)   grab_wsl   ;;
+    macos) grab_macos  ;;
+    linux) grab_linux  ;;
+esac
+
+if [[ ! -s "$OUTFILE" ]]; then
+    rm -f "$OUTFILE"
+    echo "Clipboard image save failed or file is empty." >&2
+    exit 3
+fi
+
+echo "$OUTFILE"
